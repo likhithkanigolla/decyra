@@ -3121,10 +3121,10 @@ export async function dashboardStatsService(userId: string) {
     );
     const isAdmin = !!isAdminRow;
 
-    let adrsRow, projectsRow;
+    let adrsRow, projectsRow, countsRow;
 
     if (isAdmin) {
-      [adrsRow, projectsRow] = await Promise.all([
+      [adrsRow, projectsRow, countsRow] = await Promise.all([
         pgQuery(
           `SELECT a.id, a.status, a.full_id, a.title, a.updated_at, a.project_id, a.assigned_to, a.current_version,
                   p.name AS proj_name, p.code AS proj_code,
@@ -3137,9 +3137,22 @@ export async function dashboardStatsService(userId: string) {
           [userId],
         ),
         pgQuery("SELECT id, name, code FROM projects"),
+        pgOne(
+          `SELECT COUNT(*) AS total,
+                  COUNT(*) FILTER (WHERE a.status = 'draft') AS draft,
+                  COUNT(*) FILTER (WHERE a.status = 'under_review') AS under_review,
+                  COUNT(*) FILTER (WHERE a.status = 'approved') AS approved,
+                  COUNT(*) FILTER (WHERE a.status = 'published') AS published,
+                  COUNT(*) FILTER (WHERE a.status = 'superseded') AS superseded,
+                  COUNT(*) FILTER (WHERE a.status = 'rejected') AS rejected
+           FROM adrs a
+           JOIN projects p ON p.id = a.project_id
+           WHERE a.status <> 'draft' OR a.author_id = $1`,
+          [userId],
+        ),
       ]);
     } else {
-      [adrsRow, projectsRow] = await Promise.all([
+      [adrsRow, projectsRow, countsRow] = await Promise.all([
         pgQuery(
           `SELECT a.id, a.status, a.full_id, a.title, a.updated_at, a.project_id, a.assigned_to, a.current_version,
                   p.name AS proj_name, p.code AS proj_code,
@@ -3157,6 +3170,23 @@ export async function dashboardStatsService(userId: string) {
            JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = $1`,
           [userId],
         ),
+        pgOne(
+          `SELECT COUNT(*) AS total,
+                  COUNT(*) FILTER (WHERE a.status = 'draft') AS draft,
+                  COUNT(*) FILTER (WHERE a.status = 'under_review') AS under_review,
+                  COUNT(*) FILTER (WHERE a.status = 'approved') AS approved,
+                  COUNT(*) FILTER (WHERE a.status = 'published') AS published,
+                  COUNT(*) FILTER (WHERE a.status = 'superseded') AS superseded,
+                  COUNT(*) FILTER (WHERE a.status = 'rejected') AS rejected
+           FROM adrs a
+           JOIN projects p ON p.id = a.project_id
+           WHERE (a.status <> 'draft' OR a.author_id = $1)
+             AND EXISTS (
+               SELECT 1 FROM project_members pm
+               WHERE pm.project_id = a.project_id AND pm.user_id = $1
+             )`,
+          [userId],
+        ),
       ]);
     }
 
@@ -3169,7 +3199,7 @@ export async function dashboardStatsService(userId: string) {
            FROM adrs a
            JOIN projects p ON p.id = a.project_id
            WHERE a.status = 'under_review'
-             AND a.author_id <> $1
+             AND a.author_id IS DISTINCT FROM $1
              AND (
                $2 = true OR EXISTS (
                  SELECT 1 FROM project_members pm
@@ -3229,18 +3259,14 @@ export async function dashboardStatsService(userId: string) {
         : null,
     }));
     const counts = {
-      total: 0,
-      draft: 0,
-      under_review: 0,
-      approved: 0,
-      published: 0,
-      superseded: 0,
-      rejected: 0,
+      total: Number(countsRow?.total ?? 0),
+      draft: Number(countsRow?.draft ?? 0),
+      under_review: Number(countsRow?.under_review ?? 0),
+      approved: Number(countsRow?.approved ?? 0),
+      published: Number(countsRow?.published ?? 0),
+      superseded: Number(countsRow?.superseded ?? 0),
+      rejected: Number(countsRow?.rejected ?? 0),
     };
-    adrs.forEach((a: any) => {
-      counts.total++;
-      if (a.status in counts) counts[a.status as keyof typeof counts]++;
-    });
 
     return {
       recent: adrs,
