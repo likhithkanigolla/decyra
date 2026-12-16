@@ -11,6 +11,7 @@ import {
   approveProjectDeletion,
   revokeProjectDeletionApproval,
   migrateAdrsFromRepository,
+  bulkImportAdrs,
   exportProjectArchive,
   importProjectArchive,
   configureGitHubSync,
@@ -61,6 +62,7 @@ function ProjectDetail() {
   const approveDeletionFn = useServerFn(approveProjectDeletion);
   const revokeApprovalFn = useServerFn(revokeProjectDeletionApproval);
   const migrateAdrsFn = useServerFn(migrateAdrsFromRepository);
+  const bulkImportFn = useServerFn(bulkImportAdrs);
   const exportArchiveFn = useServerFn(exportProjectArchive);
   const importArchiveFn = useServerFn(importProjectArchive);
   const configureGitHubSyncFn = useServerFn(configureGitHubSync);
@@ -70,6 +72,8 @@ function ProjectDetail() {
   const [deletingProject, setDeletingProject] = useState(false);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [migratingRepo, setMigratingRepo] = useState(false);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [isDraggingMd, setIsDraggingMd] = useState(false);
   const [showDeleteProject, setShowDeleteProject] = useState(false);
   const [migrationSourceRepo, setMigrationSourceRepo] = useState("");
   const [migrationSourceBranch, setMigrationSourceBranch] = useState("main");
@@ -261,6 +265,75 @@ function ProjectDetail() {
     } finally {
       setSyncBusy(false);
     }
+  }
+
+  async function processBulkMarkdownFiles(fileList: FileList | File[]) {
+    const selectedFiles = Array.from(fileList);
+    if (selectedFiles.length === 0) return;
+
+    const markdownFiles = selectedFiles.filter((file) => /\.(md|markdown)$/i.test(file.name));
+    if (markdownFiles.length === 0) {
+      toast.error("No Markdown (.md or .markdown) files were selected.");
+      return;
+    }
+
+    if (markdownFiles.length > 200) {
+      toast.error("You can bulk import at most 200 Markdown files at a time.");
+      return;
+    }
+
+    const totalSize = markdownFiles.reduce((sum, f) => sum + f.size, 0);
+    if (totalSize > 10_000_000) {
+      toast.error("Selected Markdown files exceed the 10 MB bulk import limit.");
+      return;
+    }
+
+    setBulkImporting(true);
+    try {
+      const payload = await Promise.all(
+        markdownFiles.map(async (file) => ({
+          fileName:
+            (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+          markdown: await file.text(),
+        })),
+      );
+
+      const result = await bulkImportFn({
+        data: {
+          project_id: projectId,
+          files: payload,
+          update_existing: updateExistingAdrs,
+        },
+      });
+
+      setImportResultModal({
+        imported: result.imported,
+        updated: result.updated,
+        skipped: result.skipped,
+        files: result.files,
+        updatedFiles: result.updatedFiles,
+        skippedDetails: result.skippedDetails,
+      });
+      toast.success(
+        `Bulk import completed: ${result.imported} imported, ${result.updated} updated, ${result.skipped} skipped.`,
+      );
+      qc.invalidateQueries({ queryKey: ["project", projectId] });
+      qc.invalidateQueries({ queryKey: ["projects"] });
+      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      await refetch();
+    } catch (err: unknown) {
+      toast.error(getErrorMessage(err, "Failed to bulk import ADR Markdown files"));
+    } finally {
+      setBulkImporting(false);
+    }
+  }
+
+  async function handleBulkFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const files = event.currentTarget.files;
+    if (files) {
+      await processBulkMarkdownFiles(files);
+    }
+    event.currentTarget.value = "";
   }
 
   async function importProjectData(event: React.ChangeEvent<HTMLInputElement>) {
@@ -840,8 +913,8 @@ function ProjectDetail() {
                   </span>
                 </div>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  Optionally import existing Markdown ADRs from a Git repository or export/import
-                  Decyra archive JSON files.
+                  Bulk upload local Markdown ADR files, import from a Git repository, or
+                  export/import Decyra archive JSON files.
                 </p>
               </div>
             </div>
@@ -856,8 +929,69 @@ function ProjectDetail() {
           </button>
 
           {showMigration && (
-            <div className="border-t border-border p-4 pt-4 space-y-4 bg-muted/20">
+            <div className="border-t border-border p-4 pt-4 space-y-5 bg-muted/20">
               <div>
+                <h3 className="text-xs font-semibold text-foreground uppercase tracking-wide">
+                  Bulk Import Markdown Files
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Upload multiple <code className="font-mono">.md</code> files or a folder. ADRs
+                  with <code className="font-mono">[{project.code}-ADR-XXX]</code> keep their ID;
+                  others are auto-numbered sequentially. All newly imported ADRs are created as
+                  drafts.
+                </p>
+
+                <div
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setIsDraggingMd(true);
+                  }}
+                  onDragLeave={() => setIsDraggingMd(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setIsDraggingMd(false);
+                    if (!bulkImporting && event.dataTransfer.files?.length) {
+                      void processBulkMarkdownFiles(event.dataTransfer.files);
+                    }
+                  }}
+                  className={`mt-3 rounded-lg border border-dashed p-4 text-center transition-colors ${
+                    isDraggingMd ? "border-primary bg-primary/5" : "border-border bg-background/60"
+                  }`}
+                >
+                  <p className="text-xs text-muted-foreground">
+                    Drag and drop Markdown (<code className="font-mono">.md</code>) files here, or
+                    choose files / a folder below.
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                    <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground hover:opacity-90 has-[:disabled]:opacity-50">
+                      <Upload className="h-4 w-4" />
+                      {bulkImporting ? "Importing…" : "Select Markdown files"}
+                      <input
+                        type="file"
+                        multiple
+                        accept=".md,.markdown,text/markdown,text/plain"
+                        disabled={bulkImporting}
+                        onChange={handleBulkFileChange}
+                        className="sr-only"
+                      />
+                    </label>
+                    <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-3 text-sm hover:bg-accent has-[:disabled]:opacity-50">
+                      <FolderOpen className="h-4 w-4" />
+                      Select folder
+                      <input
+                        type="file"
+                        multiple
+                        disabled={bulkImporting}
+                        onChange={handleBulkFileChange}
+                        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-border">
                 <h3 className="text-xs font-semibold text-foreground uppercase tracking-wide">
                   Import Existing ADRs from Git
                 </h3>

@@ -785,6 +785,307 @@ export const migrateAdrsFromRepository = createServerFn({ method: "POST" })
     return migrateAdrsFromRepositoryService(context.userId, data);
   });
 
+// ─── bulkImportAdrs ───────────────────────────────────────────────────────────
+
+const MAX_BULK_IMPORT_FILES = 200;
+const MAX_BULK_IMPORT_BYTES = 10_000_000;
+
+export interface BulkImportAdrFileInput {
+  fileName: string;
+  markdown: string;
+}
+
+export interface BulkImportAdrsResult {
+  imported: number;
+  updated: number;
+  skipped: number;
+  files: string[];
+  updatedFiles: string[];
+  skippedFiles: string[];
+  skippedDetails: Array<{ file: string; reason: string }>;
+}
+
+const bulkImportAdrsSchema = z.object({
+  project_id: z.string().uuid(),
+  files: z
+    .array(
+      z.object({
+        fileName: z.string().trim().min(1).max(255),
+        markdown: z.string().max(500_000),
+      }),
+    )
+    .min(1)
+    .max(MAX_BULK_IMPORT_FILES),
+  update_existing: z.boolean().optional().default(false),
+});
+
+function deriveFallbackAdrTitle(fileName: string, markdown: string, parsedTitle: string): string {
+  if (parsedTitle.trim()) return parsedTitle.trim();
+  const h1Match = markdown.match(/^#\s+(.+?)\s*$/m);
+  if (h1Match?.[1]?.trim()) return h1Match[1].trim();
+  const baseName = fileName.split(/[\\/]/).pop() ?? fileName;
+  return baseName.replace(/\.(md|markdown)$/i, "").trim();
+}
+
+async function updateExistingImportedAdr(
+  adrId: string,
+  normalizedTitle: string,
+  parsed: ReturnType<typeof parseAdrMarkdown>,
+) {
+  await pgOne(
+    `UPDATE adrs
+     SET title = $1, tags = $2::text[], context = $3, decision = $4,
+         consequences = $5, alternatives = $6, design_changes = $7::jsonb,
+         major_impacts = $8::jsonb, references_data = $9::jsonb, updated_at = NOW()
+     WHERE id = $10`,
+    [
+      normalizedTitle,
+      parsed.tags ?? [],
+      parsed.context,
+      parsed.decision,
+      parsed.consequences,
+      parsed.alternatives ?? "",
+      JSON.stringify(parsed.design_changes ?? {}),
+      JSON.stringify(parsed.major_impacts ?? {}),
+      JSON.stringify(parsed.references_data ?? {}),
+      adrId,
+    ],
+  );
+}
+
+/**
+ * Bulk imports Markdown ADR files into a project as draft ADRs.
+ * Extracts [CODE-ADR-XXX] when present or auto-assigns the next project ADR number.
+ */
+export async function bulkImportAdrsService(
+  userId: string,
+  data: {
+    project_id: string;
+    files: BulkImportAdrFileInput[];
+    update_existing?: boolean;
+  },
+): Promise<BulkImportAdrsResult> {
+  const parsedInput = bulkImportAdrsSchema.parse(data);
+
+  const totalChars = parsedInput.files.reduce((sum, f) => sum + f.markdown.length, 0);
+  if (totalChars > MAX_BULK_IMPORT_BYTES) {
+    throw new Error("The selected ADR files exceed the 10 MB bulk import limit.");
+  }
+
+  const projectRow = await pgOne<{ id: string; code: string }>(
+    "SELECT id, code FROM projects WHERE id = $1",
+    [parsedInput.project_id],
+  );
+  if (!projectRow) throw new Error("Project not found.");
+
+  const isAdmin = Boolean(
+    await pgOne("SELECT 1 FROM user_roles WHERE user_id = $1 AND role = 'admin'", [userId]),
+  );
+  const isProjectAdmin = Boolean(
+    await pgOne(
+      "SELECT 1 FROM project_members WHERE project_id = $1 AND user_id = $2 AND role = 'project_admin'",
+      [parsedInput.project_id, userId],
+    ),
+  );
+  if (!isAdmin && !isProjectAdmin) {
+    throw new Error("Only admins or project admins can import ADRs.");
+  }
+
+  const imported: string[] = [];
+  const updated: string[] = [];
+  const skippedDetails: Array<{ file: string; reason: string }> = [];
+  const seenIdsInBatch = new Set<string>();
+  const seenTitlesInBatch = new Set<string>();
+
+  for (const item of parsedInput.files) {
+    if (!/\.(md|markdown)$/i.test(item.fileName)) {
+      skippedDetails.push({
+        file: item.fileName,
+        reason: "Non-markdown file or unsupported format",
+      });
+      continue;
+    }
+
+    const inspectResult = inspectAdrIdentifier(item.fileName, item.markdown, projectRow.code);
+    if (!inspectResult.success && inspectResult.reason.startsWith("Project code ")) {
+      skippedDetails.push({ file: item.fileName, reason: inspectResult.reason });
+      continue;
+    }
+
+    const explicitId = inspectResult.success ? inspectResult.data : null;
+    if (explicitId && seenIdsInBatch.has(explicitId.fullId.toUpperCase())) {
+      skippedDetails.push({
+        file: item.fileName,
+        reason: `Duplicate ADR identifier (${explicitId.fullId}) already processed in this import`,
+      });
+      continue;
+    }
+
+    const parsed = parseAdrMarkdown(item.markdown);
+    const rawTitle = explicitId
+      ? explicitId.cleanTitle || parsed.title || explicitId.fullId
+      : deriveFallbackAdrTitle(item.fileName, item.markdown, parsed.title);
+    const normalizedTitle = rawTitle.replace(/\s+/g, " ").trim().slice(0, 200);
+
+    if (normalizedTitle.length < 3) {
+      skippedDetails.push({
+        file: item.fileName,
+        reason: "ADR title must be at least 3 characters",
+      });
+      continue;
+    }
+
+    if (!parsed.context?.trim() || !parsed.decision?.trim() || !parsed.consequences?.trim()) {
+      skippedDetails.push({
+        file: item.fileName,
+        reason: "Missing required ADR sections (Context, Decision, Consequences)",
+      });
+      continue;
+    }
+
+    if (explicitId) {
+      const existing = await pgOne<{ id: string; full_id: string }>(
+        "SELECT id, full_id FROM adrs WHERE project_id = $1 AND lower(full_id) = lower($2) LIMIT 1",
+        [parsedInput.project_id, explicitId.fullId],
+      );
+      if (existing) {
+        if (parsedInput.update_existing) {
+          await updateExistingImportedAdr(existing.id, normalizedTitle, parsed);
+          updated.push(`${item.fileName} → ${existing.full_id ?? explicitId.fullId}`);
+          seenIdsInBatch.add(explicitId.fullId.toUpperCase());
+          seenTitlesInBatch.add(normalizedTitle.toLowerCase());
+        } else {
+          skippedDetails.push({
+            file: item.fileName,
+            reason: `ADR ${explicitId.fullId} already exists in this project`,
+          });
+        }
+        continue;
+      }
+    } else {
+      const titleKey = normalizedTitle.toLowerCase();
+      if (seenTitlesInBatch.has(titleKey)) {
+        skippedDetails.push({
+          file: item.fileName,
+          reason: `Duplicate ADR title "${normalizedTitle}" already processed in this import`,
+        });
+        continue;
+      }
+
+      const existingByTitle = await pgOne<{ id: string; full_id: string }>(
+        "SELECT id, full_id FROM adrs WHERE project_id = $1 AND lower(title) = lower($2) LIMIT 1",
+        [parsedInput.project_id, normalizedTitle],
+      );
+      if (existingByTitle) {
+        if (parsedInput.update_existing) {
+          await updateExistingImportedAdr(existingByTitle.id, normalizedTitle, parsed);
+          updated.push(`${item.fileName} → ${existingByTitle.full_id}`);
+          seenTitlesInBatch.add(titleKey);
+        } else {
+          skippedDetails.push({
+            file: item.fileName,
+            reason: `ADR with title "${normalizedTitle}" already exists in this project`,
+          });
+        }
+        continue;
+      }
+    }
+
+    const designChanges = parsed.design_changes ?? {
+      api_changes: "",
+      workflow_changes: "",
+      service_changes: "",
+      infrastructure_changes: "",
+      data_model_changes: "",
+    };
+    const majorImpacts = parsed.major_impacts ?? {
+      operational: "",
+      testing: "",
+      security: "",
+      documentation: "",
+      scalability: "",
+    };
+    const referencesData = parsed.references_data ?? {
+      pull_requests: [],
+      git_commits: [],
+      design_docs: [],
+      wiki_pages: [],
+      external: [],
+    };
+
+    const insert = explicitId
+      ? await pgOne<{ id: string; full_id: string }>(
+          `INSERT INTO adrs
+           (project_id, title, tags, context, decision, consequences, alternatives,
+            design_changes, major_impacts, references_data, author_id, adr_number, full_id, status)
+           VALUES ($1, $2, $3::text[], $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11, $12, $13, 'draft')
+           RETURNING id, full_id`,
+          [
+            parsedInput.project_id,
+            normalizedTitle,
+            parsed.tags ?? [],
+            parsed.context,
+            parsed.decision,
+            parsed.consequences,
+            parsed.alternatives ?? "",
+            JSON.stringify(designChanges),
+            JSON.stringify(majorImpacts),
+            JSON.stringify(referencesData),
+            userId,
+            explicitId.adrNumber,
+            explicitId.fullId,
+          ],
+        )
+      : await pgOne<{ id: string; full_id: string }>(
+          `INSERT INTO adrs
+           (project_id, title, tags, context, decision, consequences, alternatives,
+            design_changes, major_impacts, references_data, author_id, status)
+           VALUES ($1, $2, $3::text[], $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11, 'draft')
+           RETURNING id, full_id`,
+          [
+            parsedInput.project_id,
+            normalizedTitle,
+            parsed.tags ?? [],
+            parsed.context,
+            parsed.decision,
+            parsed.consequences,
+            parsed.alternatives ?? "",
+            JSON.stringify(designChanges),
+            JSON.stringify(majorImpacts),
+            JSON.stringify(referencesData),
+            userId,
+          ],
+        );
+
+    if (insert) {
+      const assignedId = insert.full_id ?? explicitId?.fullId ?? "";
+      imported.push(assignedId ? `${item.fileName} → ${assignedId}` : item.fileName);
+      if (explicitId) {
+        seenIdsInBatch.add(explicitId.fullId.toUpperCase());
+      }
+      seenTitlesInBatch.add(normalizedTitle.toLowerCase());
+    }
+  }
+
+  return {
+    imported: imported.length,
+    updated: updated.length,
+    skipped: skippedDetails.length,
+    files: imported,
+    updatedFiles: updated,
+    skippedFiles: skippedDetails.map((s) => s.file),
+    skippedDetails,
+  };
+}
+
+export const bulkImportAdrs = createServerFn({ method: "POST" })
+  .middleware([requireFlexibleAuth])
+  .validator((d: unknown) => bulkImportAdrsSchema.parse(d))
+  .handler(async ({ context: rawCtx, data }) => {
+    const context = ctx(rawCtx);
+    return bulkImportAdrsService(context.userId, data);
+  });
+
 const projectArchiveAdrSchema = z.object({
   source_full_id: z.string().max(100).optional(),
   title: z.string().trim().min(3).max(200),
